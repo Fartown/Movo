@@ -6,6 +6,8 @@ internal class VoiceTurnCoordinator(
     private val localCommands: Set<String> = emptySet(),
     /** 这个对话还有后台监听在跑：没有在跑的一轮时「结束任务」也要结束它们（规范 8.12「结束」）。 */
     private val hasBackgroundTask: () -> Boolean = { false },
+    /** 这个对话的任务在跑还是停着（口令「暂停」「继续」按它判断，规范 8.5）。 */
+    private val taskState: () -> VoiceTaskState = { VoiceTaskState.NONE },
 ) {
     data class Turn(val id: Long, val text: String)
     sealed interface Action {
@@ -17,6 +19,10 @@ internal class VoiceTurnCoordinator(
         data object DiscardSpeech : Action
         data object ResumeSpeech : Action
         data object CancelTask : Action
+        /** 口令「暂停」：任务在跑时暂停（规范 8.5）。 */
+        data object PauseTask : Action
+        /** 口令「继续」：任务暂停或停手时交回（定稿 27，等于点「继续」）。 */
+        data object ResumeTask : Action
         data object EndSession : Action
         data class Notice(val text: String) : Action
         data class Local(val command: String) : Action
@@ -115,6 +121,18 @@ internal class VoiceTurnCoordinator(
                 listOf(Action.DiscardSpeech) + if (running != null || hasBackgroundTask()) listOf(Action.CancelTask)
                 else listOf(Action.Notice("当前没有正在执行的任务"))
             }
+            // 只在任务停着时才是口令；其他时候「继续」照常当一句话（比如补充给正在跑的任务）。
+            "继续", "继续吧", "接着做", "你继续", "继续做" -> if (taskState() == VoiceTaskState.PAUSED) {
+                listOf(Action.ResumeTask, Action.Notice("好的，接着做"))
+            } else {
+                submit(turn)
+            }
+            // 只在任务在跑时才是口令；没有任务时说「暂停」可能是要停音乐，照常交给 Agent。
+            "暂停", "暂停一下", "暂停任务", "先暂停" -> if (taskState() == VoiceTaskState.RUNNING) {
+                listOf(Action.PauseTask, Action.Notice("已暂停，说「继续」接着做"))
+            } else {
+                submit(turn)
+            }
             "等一下", "稍等", "等等", "停", "停一下" -> {
                 responseOwner = null
                 deferredAnswer = null
@@ -205,3 +223,6 @@ internal class VoiceTurnCoordinator(
         return listOf(Action.DiscardSpeech, Action.EndSession)
     }
 }
+
+/** 语音所在对话的任务：没有 / 在跑 / 暂停（含你碰屏幕后的停手）。 */
+internal enum class VoiceTaskState { NONE, RUNNING, PAUSED }

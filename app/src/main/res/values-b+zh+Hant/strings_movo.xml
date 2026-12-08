@@ -240,6 +240,13 @@
   <string name="movo_overlay_pause">暫停</string>
   <string name="movo_overlay_resume">繼續</string>
   <string name="movo_overlay_paused">已暫停</string>
+  <!-- 人接管（定稿 27） -->
+  <string name="movo_overlay_stopped_for_you">已停手</string>
+  <string name="movo_takeover_in_progress">你在操作</string>
+  <string name="movo_takeover_seconds">你操作了 %1$d 秒</string>
+  <string name="movo_takeover_minutes">你操作了 %1$d 分 %2$d 秒</string>
+  <string name="movo_takeover_done">你操作過手機</string>
+  <string name="movo_orb_hint_stopped">已停手，你來操作</string>
   <string name="movo_overlay_type">打字補充</string>
   <string name="movo_overlay_orb">Movo</string>
   <string name="movo_overlay_voice_context">第 %1$d 步·說的話會補充到目前任務</string>

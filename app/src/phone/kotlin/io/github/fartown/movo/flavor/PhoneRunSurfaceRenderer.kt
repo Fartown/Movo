@@ -150,6 +150,11 @@ internal object PhoneRunSurfaceRenderer : RunSurfaceRenderer {
     }
 
     @Composable
+    override fun OrbHint(visible: Boolean, anchorEnd: Boolean) {
+        io.github.fartown.movo.agent.overlay.AgentOverlayOrbHint(visible = visible, anchorEnd = anchorEnd)
+    }
+
+    @Composable
     override fun Interaction(
         model: AgentInteractionUiState,
         onApprove: () -> Unit,

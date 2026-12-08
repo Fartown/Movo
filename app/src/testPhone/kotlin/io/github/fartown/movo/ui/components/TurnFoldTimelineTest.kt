@@ -206,4 +206,18 @@ class TurnFoldTimelineTest {
     fun historyIsNeverHeld() {
         assertFalse(TurnEndHold(streaming = false).live(isStreaming = false, isSettling = false, isAnchored = false))
     }
+
+    /** 定稿 27：「你在操作 / 你操作了 N 秒」和「你的补充」一样留在执行卡里，不另起一行、不算步骤。 */
+    @Test
+    fun takeoverRowStaysInsideTheWorkCard() {
+        val takeover = SystemNoticeMessageUi("notice-run-takeover-1", SystemNoticeCode.Takeover, detail = "8000")
+        val entries = listOf(user, tool(1), takeover, tool(2, 2_000L, 2_400L), text(3, "已按你改的去冰下单。"))
+            .toTimelineEntries(isStreaming = true)
+        assertEquals(listOf("u1", "work-run-tool-1-c1", "assistant-run-3-1"), entries.map { it.key })
+        assertEquals(
+            listOf("run-tool-1-c1", "notice-run-takeover-1", "run-tool-2-c2"),
+            (entries[1] as AgentTimelineEntry.WorkProcess).messages.map { it.id },
+        )
+        assertTrue(takeover.isTakeoverRow())
+    }
 }

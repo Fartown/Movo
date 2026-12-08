@@ -110,13 +110,45 @@ internal class AgentRunController {
 
     /**
      * 恢复执行：唤醒被 [throwIfCancelled] 阻塞的工作线程，从挂起点继续。
+     *
+     * [handBackNote] 不为空 = 交回（定稿 27-5）：暂停期间屏幕可能被用户改过，暂停前决定、还没执行的工具调用作废
+     * （[staleDecision]），这句话交给模型，让它先看屏幕再决定。打字补充、只看了一眼通知栏的自动继续不带，照原计划接着做。
      */
-    fun resume() {
+    fun resume(handBackNote: String? = null) {
         lock.withLock {
+            if (handBackNote != null) {
+                decisionStale = true
+                pendingHandBackNote = handBackNote
+            }
             paused = false
             pauseCondition.signalAll()
         }
     }
+
+    /** 交回之后、下一次模型请求之前：这期间要执行的调用都是暂停前决定的。 */
+    private var decisionStale = false
+    private var pendingHandBackNote: String? = null
+
+    /**
+     * 这次工具调用是交回前决定的吗：是就不执行。返回值里的 [StaleDecision.note] 只在这一批第一条作废结果里给一次。
+     */
+    fun staleDecision(): StaleDecision? = lock.withLock {
+        if (!decisionStale) return null
+        StaleDecision(pendingHandBackNote).also { pendingHandBackNote = null }
+    }
+
+    /**
+     * 每次发起模型请求前调用：这次请求按交回后的屏幕重新决定。返回还没交给模型的那句话（这一批工具都执行完了才交回时），
+     * 由调用方附在这批最后一条工具结果上。
+     */
+    fun beginDecision(): String? = lock.withLock {
+        val note = pendingHandBackNote
+        pendingHandBackNote = null
+        decisionStale = false
+        note
+    }
+
+    data class StaleDecision(val note: String?)
 
     /**
      * 检查点：若已取消则抛异常；若已暂停则阻塞挂起直到恢复或取消。

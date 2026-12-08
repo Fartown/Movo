@@ -1526,8 +1526,11 @@ private fun List<AgentChatMessageUi>.groupTimelineEntries(): List<AgentTimelineE
     }
 
     arrangeTurnsForTimeline(this@groupTimelineEntries).forEach { message ->
-        // 执行中的补充紧跟在工作过程之后时，作为「你的补充」步骤留在同一张执行卡里（规范 8.1、8.4）。
-        if (message.isWorkProcessMessage() || (message.isRunSupplement() && workMessages.isNotEmpty())) {
+        // 执行中的补充紧跟在工作过程之后时，作为「你的补充」步骤留在同一张执行卡里（规范 8.1、8.4）；
+        // 「你在操作」同样（定稿 27）。
+        if (message.isWorkProcessMessage() ||
+            ((message.isRunSupplement() || message.isTakeoverRow()) && workMessages.isNotEmpty())
+        ) {
             workMessages += message
         } else {
             flushWorkProcess()

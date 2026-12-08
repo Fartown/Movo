@@ -2,6 +2,7 @@ package io.github.fartown.movo.agent.overlay
 
 import androidx.compose.runtime.Immutable
 import io.github.fartown.movo.agent.runtime.AgentEvent
+import io.github.fartown.movo.agent.runtime.PauseReason
 
 /** Agent 浮窗所处的阶段。 */
 internal enum class AgentOverlayPhase { RUNNING, PAUSED, FINISHED, FAILED }
@@ -50,7 +51,11 @@ internal data class AgentOverlayState(
     /** 暂停开始的时刻（暂停中计时冻结）与累计暂停时长。 */
     val pausedAtMillis: Long? = null,
     val pausedTotalMillis: Long = 0L,
+    /** 暂停的原因：你碰屏幕引起的（[PauseReason.byTouch]）展开卡右上写「已停手」（定稿 27）。不在暂停时为 null。 */
+    val pauseReason: PauseReason? = null,
 ) {
+    /** 展开卡标题「第 N 步」：只数工具步骤，「你在操作」不算一步。 */
+    val toolStepCount: Int get() = steps.count { !it.takeover }
     /** 计时：从第一步开始到现在（暂停中冻结在暂停那一刻），扣掉暂停过的时长。 */
     fun elapsedMillis(now: Long): Long? {
         val start = startedAtMillis ?: return null
@@ -81,6 +86,9 @@ internal data class OverlayStep(
     val id: String,
     val title: String,
     val status: OverlayStepStatus,
+    /** 「你在操作」那一行（定稿 27）：[takeoverMs] 为空 = 还在操作，交回后是操作了多久。标题由界面按语言写。 */
+    val takeover: Boolean = false,
+    val takeoverMs: Long? = null,
 )
 
 internal enum class OverlayStepStatus { RUNNING, DONE, FAILED }
@@ -98,9 +106,12 @@ private fun AgentOverlayState.startStep(id: String, title: String, atMillis: Lon
 private fun AgentOverlayState.finishStep(id: String, success: Boolean): AgentOverlayState =
     copy(steps = steps.map { if (it.id == id) it.copy(status = if (success) OverlayStepStatus.DONE else OverlayStepStatus.FAILED) else it })
 
-/** 暂停：记下暂停时刻，计时冻结。 */
-internal fun AgentOverlayState.markPaused(now: Long = System.currentTimeMillis()): AgentOverlayState =
-    copy(phase = AgentOverlayPhase.PAUSED, status = AgentOverlayStatus.Paused, pausedAtMillis = pausedAtMillis ?: now)
+/** 暂停：记下暂停时刻，计时冻结。同一次暂停里原因可以变（你碰屏幕后确认是只拉通知栏还是在操作）。 */
+internal fun AgentOverlayState.markPaused(
+    now: Long = System.currentTimeMillis(),
+    reason: PauseReason = PauseReason.MANUAL,
+): AgentOverlayState =
+    copy(phase = AgentOverlayPhase.PAUSED, status = AgentOverlayStatus.Paused, pausedAtMillis = pausedAtMillis ?: now, pauseReason = reason)
 
 /** 继续：把这段暂停加进累计暂停时长。 */
 internal fun AgentOverlayState.markResumed(now: Long = System.currentTimeMillis()): AgentOverlayState =
@@ -109,6 +120,7 @@ internal fun AgentOverlayState.markResumed(now: Long = System.currentTimeMillis(
         status = AgentOverlayStatus.Continuing,
         pausedAtMillis = null,
         pausedTotalMillis = pausedTotalMillis + (pausedAtMillis?.let { now - it } ?: 0L),
+        pauseReason = null,
     )
 
 /**
@@ -121,7 +133,7 @@ internal fun AgentOverlayState.applyEvent(event: AgentEvent): AgentOverlayState 
     val next = reduce(event)
     // 暂停只在下一个检查点生效：暂停前已发出的请求和工具仍会陆续回报事件，这些事件不能把界面改回「运行中」。
     // 继续由服务直接写回 RUNNING；结束 / 失败照常生效。
-    return if (phase == AgentOverlayPhase.PAUSED && next.phase == AgentOverlayPhase.RUNNING && event != AgentEvent.RunResumed) {
+    return if (phase == AgentOverlayPhase.PAUSED && next.phase == AgentOverlayPhase.RUNNING && event !is AgentEvent.RunResumed) {
         next.copy(phase = AgentOverlayPhase.PAUSED, status = status)
     } else {
         next
@@ -255,9 +267,26 @@ private fun AgentOverlayState.reduce(event: AgentEvent): AgentOverlayState = whe
         pausedAtMillis = pausedAtMillis ?: System.currentTimeMillis(),
     )
 
-    AgentEvent.RunPaused -> markPaused()
+    is AgentEvent.RunPaused -> markPaused(reason = event.reason).let { paused ->
+        // 确认你在操作：最近几步末尾插「你在操作」（定稿 27-4）。
+        if (event.reason == PauseReason.TAKEOVER && steps.none { it.takeover && it.takeoverMs == null }) {
+            paused.copy(steps = steps + OverlayStep("takeover-${steps.count { it.takeover } + 1}", "", OverlayStepStatus.RUNNING, takeover = true))
+        } else {
+            paused
+        }
+    }
 
-    AgentEvent.RunResumed -> if (phase == AgentOverlayPhase.PAUSED) markResumed() else this
+    is AgentEvent.RunResumed -> if (phase == AgentOverlayPhase.PAUSED) {
+        markResumed().copy(steps = steps.map { step ->
+            if (step.takeover && step.takeoverMs == null) {
+                step.copy(status = OverlayStepStatus.DONE, takeoverMs = event.takeoverMs ?: 0L)
+            } else {
+                step
+            }
+        })
+    } else {
+        this
+    }
 
     // 交互卡由应用内会话面渲染，悬浮球状态保持不变（卡片自身承载提问/审批）。
     is AgentEvent.InteractionRequested -> this

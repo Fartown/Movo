@@ -842,7 +842,11 @@ open class AgentAccessibilityService : AccessibilityService() {
      * 可能是更早的剪贴板内容（小米浏览器），小米笔记的网页编辑器则根本粘不进去；丢了换行就在结果里说明。
      * 写完在 [READBACK_WINDOW_MS] 内反复读回：网页里的文字约 100ms 后才更新，马上读是旧值（真机实验）。
      */
-    fun writeText(snapshot: NodeSnapshot?, index: Int?, text: String, append: Boolean): NodeActionResult {
+    /** 写输入框（聚焦、设置文字、粘贴）；期间同 [performNodeAction] 标记为 Agent 操作。 */
+    fun writeText(snapshot: NodeSnapshot?, index: Int?, text: String, append: Boolean): NodeActionResult =
+        AgentTouchInjection.during(AgentTouchInjection.Kind.NODE_ACTION) { writeTextNow(snapshot, index, text, append) }
+
+    private fun writeTextNow(snapshot: NodeSnapshot?, index: Int?, text: String, append: Boolean): NodeActionResult {
         val node = when (val target = writeTarget(snapshot, index)) {
             is WriteTarget.Found -> target.node
             is WriteTarget.Missing -> return target.result
@@ -1929,11 +1933,15 @@ open class AgentAccessibilityService : AccessibilityService() {
     private fun AccessibilityNodeInfo.bounds(): Rect =
         Rect().also { getBoundsInScreen(it) }
 
+    /**
+     * 对节点做无障碍操作。期间标记为 Agent 操作（[AgentTouchInjection.Kind.NODE_ACTION]）：HyperOS 执行点击时会模拟一次
+     * 不带无障碍标志的按下，不能被当成用户碰了屏幕（定稿 27）。
+     */
     private fun performNodeAction(
         node: AccessibilityNodeInfo,
         action: Int,
         args: Bundle? = null
-    ): ActionDispatch =
+    ): ActionDispatch = AgentTouchInjection.during(AgentTouchInjection.Kind.NODE_ACTION) {
         when (val result = callOnMainSync {
             if (args == null) node.performAction(action) else node.performAction(action, args)
         }) {
@@ -1943,6 +1951,7 @@ open class AgentAccessibilityService : AccessibilityService() {
             MainThreadCallResult.NOT_STARTED -> ActionDispatch.REJECTED
             MainThreadCallResult.OUTCOME_UNKNOWN -> ActionDispatch.OUTCOME_UNKNOWN
         }
+    }
 
     /**
      * 从 ([startX], [startY]) 按下的手势（[AgentTouchInjection]）：挡在起点上的展开卡先让开；执行期间标记为 Agent 注入，
@@ -2066,13 +2075,16 @@ open class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 主线程上做一次无障碍操作（输入法回车、系统返回等）；期间同 [performNodeAction] 标记为 Agent 操作。 */
     private fun runNodeActionOnMainSync(block: () -> NodeActionResult): NodeActionResult =
-        when (val result = callOnMainSync(block)) {
-            is MainThreadCallResult.Completed -> result.value
-                ?: NodeActionResult.failure("ACTION_FAILED", "无障碍动作执行异常")
-            MainThreadCallResult.NOT_STARTED ->
-                NodeActionResult.failure("SERVICE_TIMEOUT", "无障碍服务主线程无响应，动作未执行")
-            MainThreadCallResult.OUTCOME_UNKNOWN -> NodeActionResult.outcomeUnknown()
+        AgentTouchInjection.during(AgentTouchInjection.Kind.NODE_ACTION) {
+            when (val result = callOnMainSync(block)) {
+                is MainThreadCallResult.Completed -> result.value
+                    ?: NodeActionResult.failure("ACTION_FAILED", "无障碍动作执行异常")
+                MainThreadCallResult.NOT_STARTED ->
+                    NodeActionResult.failure("SERVICE_TIMEOUT", "无障碍服务主线程无响应，动作未执行")
+                MainThreadCallResult.OUTCOME_UNKNOWN -> NodeActionResult.outcomeUnknown()
+            }
         }
 
     private fun <T> runOnMainSync(block: () -> T): T? =

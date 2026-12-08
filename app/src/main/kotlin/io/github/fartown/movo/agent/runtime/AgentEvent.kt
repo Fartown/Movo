@@ -263,14 +263,19 @@ internal sealed interface AgentEvent {
             "run_failed reason_chars=${reason.length}"
     }
 
-    /** 用户在悬浮球展开卡里暂停了这次运行（规范 8.1、8.2「已暂停」）；在下一个检查点生效。 */
-    data object RunPaused : AgentEvent {
-        override fun toLogLine(): String = "run_paused"
+    /**
+     * 这次运行暂停了（规范 8.1「已暂停」）；在下一个检查点生效。[reason] 见 [PauseReason]：你碰了屏幕时先是 TOUCH，
+     * 1 秒内拉下了通知栏改 SHADE，否则确认为 TAKEOVER（这时才在步骤里插「你在操作」，定稿 27）。同一次暂停里原因变了会再发一次。
+     */
+    data class RunPaused(val reason: PauseReason = PauseReason.MANUAL) : AgentEvent {
+        override fun toLogLine(): String = "run_paused reason=${reason.wireValue}"
     }
 
-    /** 暂停后继续。 */
-    data object RunResumed : AgentEvent {
-        override fun toLogLine(): String = "run_resumed"
+    /**
+     * 暂停后继续。[handBack] = 交回：先看屏幕再做（定稿 27-5）；[takeoverMs] = 你操作了多久，只在确认过「你在操作」时有。
+     */
+    data class RunResumed(val handBack: Boolean = false, val takeoverMs: Long? = null) : AgentEvent {
+        override fun toLogLine(): String = "run_resumed hand_back=$handBack takeover_ms=${takeoverMs ?: -1}"
     }
 
     /**
@@ -352,4 +357,25 @@ private fun String.extractResultCode(): String? {
         }
         .minOrNull() ?: length
     return substring(valueStart, valueEnd)
+}
+
+/**
+ * 为什么暂停（规范 8.1「人接管」，定稿 27）：
+ * [MANUAL] 点了「暂停」或说了「暂停」；[TYPING] 打开了补充输入框；
+ * [TOUCH] Agent 在别的 App 里操作时你碰了屏幕，还没确定是不是只拉通知栏；[SHADE] 只拉下了通知栏 / 控制中心；
+ * [TAKEOVER] 确认你在操作（步骤里插「你在操作」）。后三种在界面上都写「已停手」。
+ */
+enum class PauseReason(val wireValue: String) {
+    MANUAL("manual"),
+    TYPING("typing"),
+    TOUCH("touch"),
+    SHADE("shade"),
+    TAKEOVER("takeover");
+
+    /** 你碰屏幕引起的停手。 */
+    val byTouch: Boolean get() = this == TOUCH || this == SHADE || this == TAKEOVER
+
+    companion object {
+        fun fromWireValue(value: String?): PauseReason = entries.firstOrNull { it.wireValue == value } ?: MANUAL
+    }
 }

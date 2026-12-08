@@ -111,6 +111,22 @@ internal object RunLogRecorder {
         }
     }
 
+    /** 交回后作废、没有执行的调用（定稿 27-5）：原样记下模型当时要做什么。 */
+    fun toolVoided(round: Int, call: AgentModelClient.ToolCall) {
+        runCatching {
+            val session = RunLog.current() ?: return
+            session.record("tool_voided", linkedMapOf("round" to round, "id" to call.id, "name" to call.name,
+                "args" to RunLogLimits.cap(call.argumentsJson)))
+        }
+    }
+
+    /** 交回时这批工具都已执行完：给模型的那句话附在了最后一条工具结果上。 */
+    fun handBackNote(toolCallId: String, note: String) {
+        runCatching {
+            RunLog.current()?.record("hand_back_note", linkedMapOf("id" to toolCallId, "note" to note))
+        }
+    }
+
     fun interactionShown(prompt: InteractionPrompt) {
         runCatching {
             val session = RunLog.current() ?: return

@@ -160,9 +160,15 @@ internal object RunLog {
 
     fun stop(wireRunId: String, source: String) = user(wireRunId, linkedMapOf("kind" to "stop", "source" to source))
 
-    fun pause(wireRunId: String) = user(wireRunId, linkedMapOf("kind" to "pause"))
+    /** [reason]：manual / typing / touch / shade / takeover（定稿 27：你碰屏幕后先记 touch，确认后再记一次）。 */
+    fun pause(wireRunId: String, reason: String = "manual") =
+        user(wireRunId, linkedMapOf("kind" to "pause", "reason" to reason))
 
-    fun resume(wireRunId: String) = user(wireRunId, linkedMapOf("kind" to "resume"))
+    /** [handBack] = 交回（先看屏幕）；[takeoverMs] = 你操作了多久（确认过你在操作时）。 */
+    fun resume(wireRunId: String, handBack: Boolean = false, takeoverMs: Long? = null) =
+        user(wireRunId, linkedMapOf<String, Any?>("kind" to "resume", "hand_back" to handBack).apply {
+            takeoverMs?.let { put("takeover_ms", it) }
+        })
 
     fun supplement(wireRunId: String, text: String) =
         user(wireRunId, linkedMapOf("kind" to "supplement", "text" to RunLogLimits.cap(text)))

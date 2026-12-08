@@ -39,6 +39,8 @@ internal object ConversationMarkdownExporter {
         val noticeRuntimeFailed: String,
         val noticeInterrupted: String,
         val noticeContextCompaction: String = "上下文压缩",
+        /** 「你操作了 N 秒」（定稿 27），参数是毫秒；旧记录没有时长。 */
+        val noticeTakeover: (Long?) -> String = { "你操作过手机" },
     ) {
         fun toolStatus(status: ToolActivityStatusUi): String = when (status) {
             ToolActivityStatusUi.Running -> toolStatusRunning
@@ -54,6 +56,7 @@ internal object ConversationMarkdownExporter {
             SystemNoticeCode.ModelRetry -> noticeModelRetry
             SystemNoticeCode.RuntimeFailed -> noticeRuntimeFailed
             SystemNoticeCode.Interrupted -> noticeInterrupted
+            SystemNoticeCode.Takeover -> noticeTakeover(null)
         }
     }
 
@@ -121,10 +124,14 @@ internal object ConversationMarkdownExporter {
         is ToolSummaryMessageUi -> listOf(labels.toolsLineFormat.format(tools.joinToString(", ")))
             .toBlockquote()
 
-        is SystemNoticeMessageUi -> buildList {
-            add(labels.notice(code))
-            detail?.takeIf { it.isNotBlank() }?.let(::add)
-        }.toBlockquote()
+        is SystemNoticeMessageUi -> if (code == SystemNoticeCode.Takeover) {
+            listOf(labels.noticeTakeover(detail?.toLongOrNull())).toBlockquote()
+        } else {
+            buildList {
+                add(labels.notice(code))
+                detail?.takeIf { it.isNotBlank() }?.let(::add)
+            }.toBlockquote()
+        }
 
         else -> null
     }

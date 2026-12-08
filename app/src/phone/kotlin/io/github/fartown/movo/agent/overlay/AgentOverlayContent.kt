@@ -8,6 +8,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -50,6 +51,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -84,6 +86,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -662,6 +666,72 @@ internal fun AgentOverlayRemoveZone(visible: Boolean) {
 }
 
 /**
+ * 你碰屏幕、Movo 停手时球旁的一句「已停手，你来操作」`Overlay/OrbHint`（定稿 27-2 / 27-3，规范 8.1、9.5）：
+ * 玻璃胶囊，高 32、圆角 16、左右内边距 10 / 12：hand 12 + 6 + `Micro/Medium` 主色；在球朝屏幕中心一侧、距球 8、与球垂直居中。
+ * 从球里长出来：起点是与球重合的 32 圆，宽度长到胶囊、同时离开球 8，内容在后半段淡入（`standard`）；收回反向（`standardExit`）。
+ * 减少动画时只淡入淡出。窗口不接触摸，盖住的地方照样点到下面的 App。窗口右（[anchorEnd]）/ 左边缘与球的外缘对齐。
+ */
+@Composable
+internal fun AgentOverlayOrbHint(visible: Boolean, anchorEnd: Boolean) {
+    val reduced = LocalReducedMotion.current
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(visible, reduced) {
+        if (reduced) progress.snapTo(if (visible) 1f else 0f)
+        else progress.animateTo(if (visible) 1f else 0f, if (visible) MovoMotion.standard() else MovoMotion.standardExit())
+    }
+    val text = stringResource(R.string.movo_orb_hint_stopped)
+    val density = LocalDensity.current
+    var fullWidth by remember { mutableIntStateOf(0) }
+    val orb = with(density) { 32.dp.toPx() }
+    val gap = with(density) { 40.dp.toPx() }
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        modifier = Modifier.fillMaxSize().semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+        contentAlignment = if (anchorEnd) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        val p = progress.value
+        if (p <= 0f) return@Box
+        // 胶囊底：宽度从球的 32 长到内容宽，同时从贴着球（与球重合）挪到离球 8。
+        // 内容还没量出来的第一帧按球的大小画，不出现 0 宽的一帧。
+        val width = when {
+            fullWidth == 0 -> orb
+            reduced -> fullWidth.toFloat()
+            else -> orb + (fullWidth - orb) * p
+        }
+        val offset = if (reduced) gap else gap * p
+        Box(
+            modifier = Modifier
+                .graphicsLayer {
+                    translationX = if (anchorEnd) -offset else offset
+                    alpha = if (reduced) p else 1f
+                }
+                .width(with(density) { width.toDp() })
+                .height(32.dp)
+                .dropShadow(shape, Shadow(radius = 16.dp, spread = (-4).dp, offset = DpOffset(0.dp, 6.dp), color = MovoColors.shadow, alpha = 0.10f))
+                .clip(shape)
+                .background(GlassSurface)
+                .border(0.5.dp, MovoColors.borderHairline, shape),
+        )
+        // 内容按最终位置摆，后半段淡入；量出来的宽度给胶囊用。
+        Row(
+            modifier = Modifier
+                .graphicsLayer {
+                    translationX = if (anchorEnd) -gap else gap
+                    alpha = if (reduced) p else ((p - 0.5f) / 0.5f).coerceIn(0f, 1f)
+                }
+                .onSizeChanged { fullWidth = it.width }
+                .height(32.dp)
+                .padding(start = 10.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MovoIcon(MovoIcons.Hand, null, size = 12.dp, tint = MovoColors.textPrimary)
+            Spacer(Modifier.width(6.dp))
+            Text(text, style = MovoTypography.microMedium, color = MovoColors.textPrimary, maxLines = 1)
+        }
+    }
+}
+
+/**
  * 悬浮球展开卡 `Overlay/Panel`：宽 224、内边距 4、圆角 16、玻璃材质。
  * 「第 N 步·动作」+ 计时 → 最近 3 步（12 图标 + Micro/Medium）→ 底部操作行（紧凑档 24，热区 32）：
  * 左 = 打字补充（键盘）、语音对话（声波）；右 = 运行中「‖ 暂停」，暂停后「结束任务」+「▶ 继续」。同一时刻只出现一种「停」。
@@ -1055,8 +1125,8 @@ private fun PanelHeader(state: AgentOverlayState) {
         }
         value = System.currentTimeMillis()
     }
-    val stepCount = state.steps.size
-    val current = state.steps.lastOrNull()
+    val stepCount = state.toolStepCount
+    val current = state.steps.lastOrNull { !it.takeover }
     Row(
         modifier = Modifier.fillMaxWidth().height(32.dp).padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1098,13 +1168,21 @@ private fun PanelHeader(state: AgentOverlayState) {
                     color = MovoColors.textSecondary,
                     modifier = Modifier.graphicsLayer { alpha = 1f - pausedLabel.value },
                 )
-                Text(
-                    stringResource(R.string.movo_overlay_paused),
-                    style = MovoTypography.labelMedium,
-                    color = MovoColors.textSecondary,
-                    maxLines = 1,
+                // 你碰屏幕引起的写「已停手」（定稿 27），和「已暂停」同一格交叉淡化。
+                AnimatedContent(
+                    targetState = state.pauseReason?.byTouch == true,
+                    transitionSpec = { fadeIn(MovoMotion.fast()) togetherWith fadeOut(MovoMotion.fastExit()) },
+                    contentAlignment = Alignment.CenterEnd,
                     modifier = Modifier.graphicsLayer { alpha = pausedLabel.value },
-                )
+                    label = "panelPausedReason",
+                ) { byTouch ->
+                    Text(
+                        stringResource(if (byTouch) R.string.movo_overlay_stopped_for_you else R.string.movo_overlay_paused),
+                        style = MovoTypography.labelMedium,
+                        color = MovoColors.textSecondary,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -1153,6 +1231,7 @@ private fun RecentSteps(state: AgentOverlayState) {
                 MovoEntrance(play = isNew, shift = 6.dp, durationMillis = MovoMotion.FAST) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 16.dp)) {
                         val icon = when {
+                            step.takeover -> StepIcon.HAND
                             isCurrent && paused -> StepIcon.PAUSED
                             step.status == OverlayStepStatus.RUNNING -> StepIcon.RUNNING
                             step.status == OverlayStepStatus.DONE -> StepIcon.DONE
@@ -1173,6 +1252,10 @@ private fun RecentSteps(state: AgentOverlayState) {
                             Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
                                 when (current) {
                                     StepIcon.PAUSED -> MovoIcon(MovoIcons.Pause, null, size = 12.dp, tint = MovoColors.textSecondary)
+                                    StepIcon.HAND -> MovoIcon(
+                                        MovoIcons.Hand, null, size = 12.dp,
+                                        tint = if (isCurrent && step.takeoverMs == null) MovoColors.textPrimary else MovoColors.textSecondary,
+                                    )
                                     StepIcon.RUNNING -> MovoSpinner(size = 12.dp)
                                     StepIcon.DONE -> MovoIcon(MovoIcons.Check, null, size = 12.dp, tint = MovoColors.greenFg)
                                     StepIcon.FAILED -> MovoIcon(MovoIcons.X, null, size = 12.dp, tint = MovoColors.roseFg)
@@ -1181,7 +1264,7 @@ private fun RecentSteps(state: AgentOverlayState) {
                         }
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            step.title,
+                            if (step.takeover) takeoverStepTitle(step.takeoverMs) else step.title,
                             style = MovoTypography.microMedium,
                             color = if (isCurrent) MovoColors.textPrimary else MovoColors.textSecondary,
                             maxLines = 1,
@@ -1194,7 +1277,14 @@ private fun RecentSteps(state: AgentOverlayState) {
     }
 }
 
-private enum class StepIcon { PAUSED, RUNNING, DONE, FAILED }
+private enum class StepIcon { PAUSED, RUNNING, DONE, FAILED, HAND }
+
+/** 「你在操作」/ 交回后「你操作了 N 秒」（定稿 27）。 */
+@Composable
+internal fun takeoverStepTitle(takeoverMs: Long?): String = when {
+    takeoverMs == null -> stringResource(R.string.movo_takeover_in_progress)
+    else -> io.github.fartown.movo.ui.components.formatTakeoverDuration(takeoverMs)
+}
 
 /** 展开卡状态说明：`Micro/Medium` 次要色、最多 2 行（与失败原因同一写法），出现 / 消失淡入淡出并收放高度。 */
 @Composable
@@ -1324,7 +1414,7 @@ private fun PanelVoiceBody(state: AgentOverlayState, voice: VoiceSessionUiState)
             ) {
                 PanelTranscript(lastTranscript)
             }
-            val stepCount = state.steps.size
+            val stepCount = state.toolStepCount
             Text(
                 text = if (stepCount > 0) {
                     stringResource(R.string.movo_overlay_voice_context, stepCount)

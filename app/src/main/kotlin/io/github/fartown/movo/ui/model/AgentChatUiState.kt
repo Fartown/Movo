@@ -126,7 +126,13 @@ enum class SystemNoticeCode(val wireValue: String) {
     RuntimeFailed("runtime_failed"),
     ModelRetry("model_retry"),
     ContextCompaction("context_compaction"),
-    Interrupted("interrupted");
+    Interrupted("interrupted"),
+
+    /**
+     * 「你在操作 / 你操作了 N 秒」（定稿 27）：Agent 在别的 App 里操作时你碰了屏幕、Movo 停手的那一段。
+     * [SystemNoticeMessageUi.detail] 存操作了多少毫秒；进行中 [SystemNoticeMessageUi.running]。
+     */
+    Takeover("takeover");
 
     companion object {
         fun fromWireValue(value: String): SystemNoticeCode? = entries.firstOrNull {

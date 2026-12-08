@@ -192,4 +192,19 @@ class VoiceTurnCoordinatorTest {
         // 没有声明为本地口令的设备（手机）照常交给 Agent。
         assertEquals(listOf(Action.Submit(VoiceTurnCoordinator.Turn(1, "看全文"))), session().say(1, "看全文"))
     }
+
+    @Test fun continueAndPauseAreCommandsOnlyWhenTheTaskIsPausedOrRunning() {
+        var task = io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.PAUSED
+        val s = VoiceTurnCoordinator(taskState = { task }).apply { start() }
+        // 停着（暂停或你碰屏幕后停手）：「继续」= 点继续。
+        assertTrue(s.say(1, "继续。").contains(Action.ResumeTask))
+        // 在跑：「暂停」暂停；「继续」是一句普通的话（补充给任务或新的一问）。
+        task = io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.RUNNING
+        assertTrue(s.say(2, "暂停").contains(Action.PauseTask))
+        assertFalse(s.say(3, "继续").contains(Action.ResumeTask))
+        // 没有任务：「暂停」可能是要停音乐，照常交给 Agent。
+        val idle = session()
+        assertTrue(idle.say(1, "暂停").single() is Action.Submit)
+        assertTrue(session().say(1, "继续").single() is Action.Submit)
+    }
 }

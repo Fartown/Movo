@@ -40,6 +40,12 @@ internal interface VoiceConversationHost {
     fun cancelVoiceRun(runId: String)
     fun stopCurrentRun()
 
+    /** 这个对话正在跑的一轮在跑还是停着（口令「暂停」「继续」，规范 8.5）。 */
+    fun voiceTaskState(conversationId: String): io.github.fartown.movo.agent.voice.conversation.VoiceTaskState =
+        io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.NONE
+    fun pauseVoiceTask(conversationId: String) = Unit
+    fun resumeVoiceTask(conversationId: String) = Unit
+
     /** 语音「结束任务」：这个对话的后台监听一起结束（5 秒内可撤销，规范 8.12「结束」）。返回是否结束了监听。 */
     fun endVoiceTaskMonitors(conversationId: String): Boolean = false
 
@@ -363,6 +369,11 @@ internal open class VoiceSessionOwner(
         override fun submit(turn: VoiceTurnCoordinator.Turn, sessionId: String) = dispatch(turn, sessionId, generation)
         override fun supplement(turn: VoiceTurnCoordinator.Turn, sessionId: String) = supplement(turn, generation)
         override fun cancelTask() { if (valid(generation)) this@VoiceSessionOwner.cancelTask() }
+        override fun pauseTask() { if (valid(generation)) conversationId?.let { app?.pauseVoiceTask(it) } }
+        override fun resumeTask() { if (valid(generation)) conversationId?.let { app?.resumeVoiceTask(it) } }
+        override fun taskState(): io.github.fartown.movo.agent.voice.conversation.VoiceTaskState =
+            conversationId?.takeIf { generation == epoch }?.let { app?.voiceTaskState(it) }
+                ?: io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.NONE
         override fun hasBackgroundTask(): Boolean = generation == epoch && this@VoiceSessionOwner.hasBackgroundTask()
         override fun onClosed() {
             if (generation != epoch) return

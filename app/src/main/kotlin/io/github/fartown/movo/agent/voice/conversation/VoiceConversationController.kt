@@ -36,13 +36,21 @@ internal class VoiceConversationController(
         /** 把这句话作为补充交给正在跑的任务；不接收时回调 [VoiceConversationSession.supplementRejected]。 */
         fun supplement(turn: VoiceTurnCoordinator.Turn, sessionId: String)
         fun cancelTask()
+        /** 口令「暂停」「继续」（规范 8.5，定稿 27）。 */
+        fun pauseTask() = Unit
+        fun resumeTask() = Unit
+        fun taskState(): VoiceTaskState = VoiceTaskState.NONE
         fun onClosed()
         /** 这次语音所在的对话还有后台监听在跑（「结束任务」要连它们一起结束）。 */
         fun hasBackgroundTask(): Boolean = false
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val turns = VoiceTurnCoordinator(FlavorModule.voiceLocalCommands, hasBackgroundTask = { host.hasBackgroundTask() })
+    private val turns = VoiceTurnCoordinator(
+        FlavorModule.voiceLocalCommands,
+        hasBackgroundTask = { host.hasBackgroundTask() },
+        taskState = { host.taskState() },
+    )
     private val commitGate = VoiceCommitGate()
     private var engine: DoubaoDialogEngine? = null
     private var generation = 0L
@@ -215,6 +223,14 @@ internal class VoiceConversationController(
                 status = "正在停止任务…"
                 publish("cancel.request")
                 host.cancelTask()
+            }
+            VoiceTurnCoordinator.Action.PauseTask -> {
+                publish("pause.request")
+                host.pauseTask()
+            }
+            VoiceTurnCoordinator.Action.ResumeTask -> {
+                publish("resume.request")
+                host.resumeTask()
             }
             VoiceTurnCoordinator.Action.EndSession -> {
                 idleEndsAt.value = 0L

@@ -81,6 +81,10 @@ internal interface RunSurfaceRenderer {
     @Composable
     fun RemoveZone(visible: Boolean)
 
+    /** 你碰屏幕、Movo 停手时球旁的「已停手，你来操作」（定稿 27-2）；窗口不接触摸。电视没有触摸，不用。 */
+    @Composable
+    fun OrbHint(visible: Boolean, anchorEnd: Boolean) = Unit
+
     /** 跨应用的审批 / 提问卡。点遮罩不作答（定稿 26-5），所以没有「取消」回调。 */
     @Composable
     fun Interaction(

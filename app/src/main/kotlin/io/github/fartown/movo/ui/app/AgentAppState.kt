@@ -1247,6 +1247,7 @@ internal class AgentAppState(
                 noticeContextCompaction = noticeText(SystemNoticeCode.ContextCompaction),
                 noticeRuntimeFailed = noticeText(SystemNoticeCode.RuntimeFailed),
                 noticeInterrupted = noticeText(SystemNoticeCode.Interrupted),
+                noticeTakeover = ::takeoverText,
             ),
         )
     }
@@ -1259,8 +1260,17 @@ internal class AgentAppState(
             SystemNoticeCode.ModelRetry -> R.string.system_notice_model_retry
             SystemNoticeCode.RuntimeFailed -> R.string.system_notice_runtime_failed
             SystemNoticeCode.Interrupted -> R.string.system_notice_interrupted
+            SystemNoticeCode.Takeover -> R.string.movo_takeover_done
         },
     )
+
+    /** 「你操作了 N 秒」（定稿 27）；旧记录没有时长写「你操作过手机」。 */
+    private fun takeoverText(ms: Long?): String {
+        if (ms == null) return appContext.getString(R.string.movo_takeover_done)
+        val seconds = ((ms + 500) / 1000).coerceAtLeast(1).toInt()
+        return if (seconds < 60) appContext.getString(R.string.movo_takeover_seconds, seconds)
+        else appContext.getString(R.string.movo_takeover_minutes, seconds / 60, seconds % 60)
+    }
 
     /** Voice and text share the same persistent conversation, role binding and preparation path. */
     override fun voiceConversationId(): String {
@@ -2690,13 +2700,18 @@ internal class AgentAppState(
                 insertMonitorRow(runId, event, persist = persistSupplement)
             }
 
-            AgentEvent.RunPaused, AgentEvent.RunResumed -> {
-                val paused = event == AgentEvent.RunPaused
+            is AgentEvent.RunPaused, is AgentEvent.RunResumed -> {
+                val paused = event is AgentEvent.RunPaused
                 conversationIdForRun(runId)?.let { id ->
                     conversationsById[id]?.let { state ->
                         if (state.isPaused != paused) updateConversation(id, state.copy(isPaused = paused))
                     }
                 }
+                // 你碰了屏幕、Movo 停手（定稿 27）：确认你在操作时在步骤里插「你在操作」，交回后写上操作了多久。
+                if (event is AgentEvent.RunPaused && event.reason == io.github.fartown.movo.agent.runtime.PauseReason.TAKEOVER) {
+                    startTakeoverRow(runId)
+                }
+                if (event is AgentEvent.RunResumed) finishTakeoverRow(runId, event.takeoverMs)
             }
 
             is AgentEvent.ToolStarted -> {
@@ -2887,7 +2902,16 @@ internal class AgentAppState(
     }
 
     /** 这一轮结束：给最近一轮已记开始、未记结束的用户消息记下结束时刻。 */
-    private fun stampTurnFinished(messages: List<AgentChatMessageUi>): List<AgentChatMessageUi> {
+    private fun stampTurnFinished(input: List<AgentChatMessageUi>): List<AgentChatMessageUi> {
+        // 停手时结束了任务（常驻通知「结束任务」等）：「你在操作」收尾，写上到结束为止操作了多久。
+        val messages = input.map { message ->
+            if (message is SystemNoticeMessageUi && message.code == SystemNoticeCode.Takeover && message.running) {
+                val ms = takeoverStartedAt.remove(message.id)?.let { android.os.SystemClock.elapsedRealtime() - it }
+                message.copy(running = false, detail = ms?.toString())
+            } else {
+                message
+            }
+        }
         val index = messages.indexOfLast { it.isTurnStart() }
         val finished = when (val target = messages.getOrNull(index)) {
             is UserMessageUi -> if (target.runStartedAtMillis == null || target.runFinishedAtMillis != null) return messages
@@ -3380,6 +3404,28 @@ internal class AgentAppState(
     }
 
     /** 语音「结束任务」：这一轮（由语音会话另行取消）和这个对话的监听一起结束（5 秒内可撤销）。返回是否结束了监听。 */
+    override fun voiceTaskState(conversationId: String): io.github.fartown.movo.agent.voice.conversation.VoiceTaskState {
+        val runId = currentRunId ?: return io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.NONE
+        if (conversationIdForRun(runId) != conversationId) return io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.NONE
+        return if (conversationsById[conversationId]?.isPaused == true) {
+            io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.PAUSED
+        } else {
+            io.github.fartown.movo.agent.voice.conversation.VoiceTaskState.RUNNING
+        }
+    }
+
+    /** 口令「暂停」（规范 8.5）。 */
+    override fun pauseVoiceTask(conversationId: String) {
+        val runId = currentRunId?.takeIf { conversationIdForRun(it) == conversationId } ?: return
+        scope.launch(Dispatchers.IO) { AgentRuntimeClient(appContext, AndroidAgentLogger).pauseRun(runId) }
+    }
+
+    /** 口令「继续」= 点「继续」（交回，定稿 27）。 */
+    override fun resumeVoiceTask(conversationId: String) {
+        val runId = currentRunId?.takeIf { conversationIdForRun(it) == conversationId } ?: return
+        scope.launch(Dispatchers.IO) { AgentRuntimeClient(appContext, AndroidAgentLogger).resumeRun(runId) }
+    }
+
     override fun endVoiceTaskMonitors(conversationId: String): Boolean =
         MonitorRegistry.endLater { it.conversationId == conversationId } != null
 
@@ -3538,6 +3584,42 @@ internal class AgentAppState(
             exitCode = detail?.toInt()?.takeIf { reasonName == MonitorEndReason.EXIT.name },
             limitMs = detail?.takeIf { reasonName == MonitorEndReason.TIMEOUT.name },
         )
+    }
+
+    /** 进行中的「你在操作」行开始的时刻（elapsedRealtime），任务在停手时结束时用来算操作了多久。 */
+    private val takeoverStartedAt = HashMap<String, Long>()
+
+    /** 「你在操作」一行（定稿 27）：同一次停手只插一行；id 按这一轮里第几次停手编号。 */
+    private fun startTakeoverRow(runId: String) {
+        updateMessages(runId) { messages ->
+            val prefix = "notice-$runId-takeover-"
+            val rows = messages.filter { it is SystemNoticeMessageUi && it.id.startsWith(prefix) }
+            if (rows.any { (it as SystemNoticeMessageUi).running }) return@updateMessages messages
+            val id = "$prefix${rows.size + 1}"
+            takeoverStartedAt[id] = android.os.SystemClock.elapsedRealtime()
+            messages + SystemNoticeMessageUi(id = id, code = SystemNoticeCode.Takeover, running = true)
+        }
+        persistConversations()
+    }
+
+    /** 交回：进行中的那一行写上操作了多久（[takeoverMs] 为空时是只看了一眼通知栏这类，不会有进行中的行）。 */
+    private fun finishTakeoverRow(runId: String, takeoverMs: Long?) {
+        var changed = false
+        updateMessages(runId) { messages ->
+            messages.map { message ->
+                if (message is SystemNoticeMessageUi && message.code == SystemNoticeCode.Takeover && message.running &&
+                    message.id.startsWith("notice-$runId-takeover-")
+                ) {
+                    changed = true
+                    val started = takeoverStartedAt.remove(message.id)
+                    val ms = takeoverMs ?: started?.let { android.os.SystemClock.elapsedRealtime() - it }
+                    message.copy(running = false, detail = ms?.toString())
+                } else {
+                    message
+                }
+            }
+        }
+        if (changed) persistConversations()
     }
 
     private fun insertSupplementMessage(

@@ -37,6 +37,7 @@ internal class AgentExecutionService : Service() {
     private var foregroundActive = false
     private val mainScope = kotlinx.coroutines.MainScope()
     private var waitingJob: kotlinx.coroutines.Job? = null
+    private var takeoverJob: kotlinx.coroutines.Job? = null
     @Volatile private var startRejected = false
 
     override fun onCreate() {
@@ -51,6 +52,14 @@ internal class AgentExecutionService : Service() {
         waitingJob = mainScope.launch {
             io.github.fartown.movo.agent.overlay.InteractionCardCoordinator.pending
                 .map { it?.let { card -> card.isApproval to card.title } }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { if (foregroundActive) refreshNotification() }
+        }
+        // 你碰屏幕、Movo 停手（定稿 27）：标题「已停手，你来操作」。
+        takeoverJob = mainScope.launch {
+            HumanTakeover.notice
+                .map { it?.let { reason -> reason == PauseReason.SHADE } }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { if (foregroundActive) refreshNotification() }
@@ -100,6 +109,7 @@ internal class AgentExecutionService : Service() {
 
     override fun onDestroy() {
         waitingJob?.cancel()
+        takeoverJob?.cancel()
         io.github.fartown.movo.diagnostics.DiagnosticsEnvironment.executionService = false
         io.github.fartown.movo.diagnostics.MemoryDiagnostics.record("lifecycle", "execution_service.destroyed")
         if (instance === this) instance = null
@@ -148,9 +158,10 @@ internal class AgentExecutionService : Service() {
         val monitors = registry.active.value
         val endings = registry.endings.value
         val waiting = io.github.fartown.movo.agent.overlay.InteractionCardCoordinator.pending.value
+        val takeover = HumanTakeover.notice.value
         val content = ExecutionNotificationContent.of(
             taskCount = leases.taskCount(), monitorCount = monitors.size, endingCount = endings.size,
-            waiting = waiting != null,
+            waiting = waiting != null, takenOver = takeover != null,
         )
         val separator = getString(R.string.monitor_names_separator)
         val title: String
@@ -160,6 +171,13 @@ internal class AgentExecutionService : Service() {
             ExecutionNotificationContent.Mode.WAITING -> {
                 title = getString(if (waiting?.isApproval == true) R.string.execution_waiting_approval else R.string.execution_waiting_question)
                 text = waiting?.title.orEmpty()
+            }
+            // 你碰屏幕、Movo 停手：「已停手，你来操作」；只拉了通知栏时写收起后会接着做。
+            ExecutionNotificationContent.Mode.TAKEN_OVER -> {
+                title = getString(R.string.execution_takeover_title)
+                text = getString(
+                    if (takeover == PauseReason.SHADE) R.string.execution_takeover_shade_text else R.string.execution_takeover_text,
+                )
             }
             // 刚结束、还能撤销：「已结束任务 / 喝水提醒也停了」+「撤销」。
             ExecutionNotificationContent.Mode.ENDED -> {
@@ -276,8 +294,11 @@ internal data class ExecutionNotificationContent(
     val taskCount: Int,
     val monitorCount: Int,
 ) {
-    /** [ENDED]：任务和监听都结束了，监听还在等待撤销期满。[WAITING]：任务停在审批卡 / 提问卡上等你作答。 */
-    enum class Mode { TASKS_ONLY, MONITORS_ONLY, MIXED, ENDED, WAITING }
+    /**
+     * [ENDED]：任务和监听都结束了，监听还在等待撤销期满。[WAITING]：任务停在审批卡 / 提问卡上等你作答。
+     * [TAKEN_OVER]：你碰了屏幕，Movo 停手等你交回（定稿 27）。
+     */
+    enum class Mode { TASKS_ONLY, MONITORS_ONLY, MIXED, ENDED, WAITING, TAKEN_OVER }
 
     enum class Action { END_TASK, UNDO }
 
@@ -286,9 +307,16 @@ internal data class ExecutionNotificationContent(
 
     companion object {
         /** [monitorCount] 只算运行中的监听；[endingCount] 是等待撤销期满的结束次数；[waiting] = 有卡等你作答。 */
-        fun of(taskCount: Int, monitorCount: Int, endingCount: Int = 0, waiting: Boolean = false): ExecutionNotificationContent = ExecutionNotificationContent(
+        fun of(
+            taskCount: Int,
+            monitorCount: Int,
+            endingCount: Int = 0,
+            waiting: Boolean = false,
+            takenOver: Boolean = false,
+        ): ExecutionNotificationContent = ExecutionNotificationContent(
             mode = when {
                 waiting && taskCount > 0 -> Mode.WAITING
+                takenOver && taskCount > 0 -> Mode.TAKEN_OVER
                 taskCount == 0 && monitorCount == 0 && endingCount > 0 -> Mode.ENDED
                 monitorCount > 0 && taskCount == 0 -> Mode.MONITORS_ONLY
                 monitorCount > 0 -> Mode.MIXED

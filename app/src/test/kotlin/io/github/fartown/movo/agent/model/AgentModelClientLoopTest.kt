@@ -869,6 +869,143 @@ class AgentModelClientLoopTest {
         taskId = "m1", name = "喝水提醒", kind = "event", seq = seq, atMillis = 0L, text = "tick", anchor = anchor,
     )
 
+    @Test
+    fun handBackDuringTheModelRequestVoidsTheWholeBatchWithoutRunningIt() {
+        val controller = AgentRunController()
+        val provider = ScriptedProvider(listOf(
+            { _, runController ->
+                // 模型还在想的时候用户碰了屏幕、又交回：这一批是按旧屏幕决定的。
+                runController.pause()
+                runController.resume("用户刚才操作过手机约 8 秒")
+                assistant(finishReason = "tool_calls", toolCalls = listOf(
+                    toolCall("call-1", "get_current_context", "{}"),
+                    toolCall("call-2", "get_current_context", "{}"),
+                ))
+            },
+            { _, _ -> assistant(content = "已按新屏幕完成", finishReason = "stop") },
+        ))
+        val executed = mutableListOf<String>()
+        val events = mutableListOf<AgentEvent>()
+
+        val result = AgentModelClient.complete(
+            config = modelConfig(),
+            typedCatalog = TestToolCatalog::build,
+            prompt = "开始",
+            toolExecutor = AgentModelClient.ToolExecutor { call ->
+                executed += call.id
+                AgentModelClient.ToolResult(JSONObject().put("ok", true).toString())
+            },
+            provider = provider,
+            runController = controller,
+            onEvent = { events += it },
+        )
+
+        assertEquals(emptyList<String>(), executed)
+        assertTrue(events.none { it is AgentEvent.ToolStarted })
+        assertEquals("已按新屏幕完成", result.content)
+        assertEquals(listOf("assistant", "tool", "tool"), provider.requests[1].roleSuffix(3))
+        val first = JSONObject(provider.requests[1].getJSONObjectFromEnd(2).getString("content"))
+        val second = JSONObject(provider.requests[1].getJSONObjectFromEnd(1).getString("content"))
+        assertEquals(AgentLoop.NOT_EXECUTED_AFTER_PAUSE, first.getString("code"))
+        assertTrue(first.getString("message").contains("用户刚才操作过手机约 8 秒"))
+        assertEquals(AgentLoop.NOT_EXECUTED_AFTER_PAUSE, second.getString("code"))
+        assertFalse(second.getString("message").contains("用户刚才操作过手机"))
+    }
+
+    @Test
+    fun handBackInTheMiddleOfABatchVoidsOnlyTheRest() {
+        val controller = AgentRunController()
+        val provider = ScriptedProvider(
+            assistant(finishReason = "tool_calls", toolCalls = listOf(
+                toolCall("call-1", "get_current_context", "{}"),
+                toolCall("call-2", "get_current_context", "{}"),
+            )),
+            assistant(content = "完成", finishReason = "stop"),
+        )
+        val executed = mutableListOf<String>()
+
+        AgentModelClient.complete(
+            config = modelConfig(),
+            typedCatalog = TestToolCatalog::build,
+            prompt = "开始",
+            toolExecutor = AgentModelClient.ToolExecutor { call ->
+                executed += call.id
+                if (call.id == "call-1") {
+                    controller.pause()
+                    controller.resume("交回说明")
+                }
+                AgentModelClient.ToolResult(JSONObject().put("ok", true).toString())
+            },
+            provider = provider,
+            runController = controller,
+        )
+
+        assertEquals(listOf("call-1"), executed)
+        val first = JSONObject(provider.requests[1].getJSONObjectFromEnd(2).getString("content"))
+        val second = JSONObject(provider.requests[1].getJSONObjectFromEnd(1).getString("content"))
+        assertTrue(first.getBoolean("ok"))
+        assertFalse(first.has("after_pause"))
+        assertTrue(second.getString("message").contains("交回说明"))
+    }
+
+    @Test
+    fun handBackAfterTheBatchFinishedRidesOnTheLastToolResultNotANewUserTurn() {
+        val controller = AgentRunController()
+        val provider = ScriptedProvider(
+            assistant(finishReason = "tool_calls", toolCalls = listOf(toolCall("call-1", "get_current_context", "{}"))),
+            assistant(content = "完成", finishReason = "stop"),
+        )
+
+        val result = AgentModelClient.complete(
+            config = modelConfig(),
+            typedCatalog = TestToolCatalog::build,
+            prompt = "开始",
+            toolExecutor = AgentModelClient.ToolExecutor {
+                controller.pause()
+                controller.resume("交回说明")
+                AgentModelClient.ToolResult(JSONObject().put("ok", true).toString())
+            },
+            provider = provider,
+            runController = controller,
+        )
+
+        // 历史里的用户消息要和界面一一对应：不多出一条 user。
+        assertEquals(listOf("user", "assistant", "tool"), provider.requests[1].roleSuffix(3))
+        val tool = JSONObject(provider.requests[1].getJSONObjectFromEnd(1).getString("content"))
+        assertTrue(tool.getBoolean("ok"))
+        assertEquals("交回说明", tool.getString("after_pause"))
+        assertTrue(result.transcript.last { it.role == "tool" }.content.contains("交回说明"))
+    }
+
+    @Test
+    fun plainResumeRunsWhatWasPlanned() {
+        val controller = AgentRunController()
+        val provider = ScriptedProvider(listOf(
+            { _, runController ->
+                runController.pause()
+                runController.resume()
+                assistant(finishReason = "tool_calls", toolCalls = listOf(toolCall("call-1", "get_current_context", "{}")))
+            },
+            { _, _ -> assistant(content = "完成", finishReason = "stop") },
+        ))
+        val executed = mutableListOf<String>()
+
+        AgentModelClient.complete(
+            config = modelConfig(),
+            typedCatalog = TestToolCatalog::build,
+            prompt = "开始",
+            toolExecutor = AgentModelClient.ToolExecutor { call ->
+                executed += call.id
+                AgentModelClient.ToolResult(JSONObject().put("ok", true).toString())
+            },
+            provider = provider,
+            runController = controller,
+        )
+
+        assertEquals(listOf("call-1"), executed)
+        assertFalse(JSONObject(provider.requests[1].getJSONObjectFromEnd(1).getString("content")).has("after_pause"))
+    }
+
     private class ScriptedProvider(
         private val responses: List<(ProviderRequest, AgentRunController) -> JSONObject>,
     ) : AgentProviderClient {

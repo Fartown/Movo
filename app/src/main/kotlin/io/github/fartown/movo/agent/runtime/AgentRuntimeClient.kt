@@ -158,6 +158,16 @@ internal class AgentRuntimeClient(
         }
     }
 
+    /** 暂停一个正在跑的 run（语音口令「暂停」）。 */
+    fun pauseRun(runId: String) {
+        if (runId.isBlank()) return
+        withRuntimeMessenger(Unit) { serviceMessenger ->
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_PAUSE)
+            msg.data = AgentRuntimeWire.ackBundle(runId)
+            serviceMessenger.send(msg)
+        }
+    }
+
     /** 把界面上提问卡/确认卡的作答回传给正在等待的 [runId]（按 [requestId] 关联，交互通道 §6.1）。 */
     fun sendInteractionReply(runId: String, requestId: String, reply: InteractionReply) {
         if (runId.isBlank() || requestId.isBlank()) return

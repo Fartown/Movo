@@ -216,6 +216,16 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
     private val bubbleVisible = mutableStateOf(true)
     /** 悬浮球停靠在右边缘（true）还是左边缘；展开卡出现在球朝屏幕中心的一侧。 */
     private val orbOnEnd = mutableStateOf(true)
+
+    // 人接管（定稿 27）：别处被按下的监听、停手的状态、球旁提示。
+    private val takeover = TakeoverTracker()
+    private val touchWatcher = io.github.fartown.movo.agent.overlay.HumanTouchWatcher(::onOutsidePress)
+    private val takeoverToken = Any()
+    private val hintRemovalToken = Any()
+    private var hintView: ComposeView? = null
+    private var hintParams: WindowManager.LayoutParams? = null
+    private val hintVisible = mutableStateOf(false)
+    private var hintShownThisStop = false
     /**
      * 待命（规范 8.1）：悬浮球出现后常驻，看过结果后回到待命（只有玻璃圆 + 光球），直到拖入「移除」区。
      * 待命时 Movo 自己的界面在前台就先藏起来，回到其他 App 再出现。
@@ -331,9 +341,13 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         lifecycleScope.launch { InteractionCardCoordinator.activeHost.collect { syncInteractionOverlay() } }
         lifecycleScope.launch { InteractionCardCoordinator.unlockInProgress.collect { syncInteractionOverlay() } }
         lifecycleScope.launch {
-            AgentAccessibilityService.systemSurfaceOpen.collect {
+            AgentAccessibilityService.systemSurfaceOpen.collect { open ->
                 syncInteractionOverlay()
                 syncSystemSurfaceHiding()
+                takeover.onShade(open, android.os.SystemClock.uptimeMillis())?.let { step ->
+                    AndroidAgentLogger.info("Agent takeover: system surface open=$open -> $step")
+                    applyTakeoverStep(step)
+                }
             }
         }
         // 后台监听增减：悬浮球在「监听中」与待命 / 完成之间切换（规范 8.12「22」）。
@@ -445,6 +459,9 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         // 否则会留下一个全屏、可获焦的透明窗口挡住触摸。
         InteractionCardCoordinator.clearRun(null)
         removeInteractionOverlay()
+        touchWatcher.detach()
+        removeOrbHintWindow()
+        HumanTakeover.publish(null)
         bubbleView?.let { view -> runCatching { windowManager?.removeView(view) } }
         orbView?.let { view -> runCatching { windowManager?.removeView(view) } }
         glowView?.let { view -> runCatching { windowManager?.removeView(view) } }
@@ -539,6 +556,15 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
                 AgentRuntimeWire.MSG_RESUME -> {
                     val runId = AgentRuntimeWire.runIdFromBundle(msg.data ?: return)
                     if (activeSession?.takeIf { !it.isTerminal }?.runId == runId) requestResume()
+                }
+
+                AgentRuntimeWire.MSG_PAUSE -> {
+                    val runId = AgentRuntimeWire.runIdFromBundle(msg.data ?: return)
+                    if (activeSession?.takeIf { !it.isTerminal }?.runId == runId &&
+                        state.value.phase == AgentOverlayPhase.RUNNING
+                    ) {
+                        requestPause()
+                    }
                 }
 
                 AgentRuntimeWire.MSG_STEER -> {
@@ -849,6 +875,7 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
                     if (phaseAfter != phaseBefore &&
                         (phaseAfter == AgentOverlayPhase.FINISHED || phaseAfter == AgentOverlayPhase.FAILED)
                     ) {
+                        endTakeover()
                         scheduleResultOrbHide()
                         updateStandbyOrbVisibility()
                     }
@@ -1336,19 +1363,186 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         }
     }
 
-    private fun requestPause() {
-        activeSession?.takeIf { !it.isTerminal }?.let { io.github.fartown.movo.diagnostics.runlog.RunLog.pause(it.runId) }
+    private fun requestPause(reason: PauseReason = PauseReason.MANUAL) {
+        activeSession?.takeIf { !it.isTerminal }?.let {
+            io.github.fartown.movo.diagnostics.runlog.RunLog.pause(it.runId, reason.wireValue)
+        }
+        if (!reason.byTouch) endTakeover()
         activeSession?.controller?.pause()
-        activeSession?.broadcast(AgentEvent.RunPaused)
-        state.value = state.value.markPaused()
+        notePause(reason)
     }
 
-    private fun requestResume() {
+    /** 暂停的原因告诉 App、展开卡与常驻通知（同一次暂停里原因可以变：你碰屏幕后确认是只拉通知栏还是在操作）。 */
+    private fun notePause(reason: PauseReason) {
+        val event = AgentEvent.RunPaused(reason)
+        activeSession?.broadcast(event)
+        state.value = state.value.applyEvent(event)
+        HumanTakeover.publish(reason)
+    }
+
+    /**
+     * 继续。[handBack] = 交回（定稿 27-5）：暂停前决定、还没执行的那一步作废，模型先看屏幕再做；
+     * 打字补充引起的暂停、只拉了一眼通知栏后的自动继续不交回，照原计划接着做。
+     */
+    private fun requestResume(handBack: Boolean = true) {
+        val typing = pausedForTyping
         pausedForTyping = false
-        activeSession?.takeIf { !it.isTerminal }?.let { io.github.fartown.movo.diagnostics.runlog.RunLog.resume(it.runId) }
-        activeSession?.controller?.resume()
-        activeSession?.broadcast(AgentEvent.RunResumed)
-        state.value = state.value.markResumed()
+        val current = state.value
+        val pausedMs = current.pausedAtMillis?.let { System.currentTimeMillis() - it } ?: 0L
+        val lookFirst = handBack && !typing && current.phase == AgentOverlayPhase.PAUSED
+        val takeoverMs = pausedMs.takeIf { current.pauseReason == PauseReason.TAKEOVER }
+        activeSession?.takeIf { !it.isTerminal }?.let {
+            io.github.fartown.movo.diagnostics.runlog.RunLog.resume(it.runId, lookFirst, takeoverMs)
+        }
+        activeSession?.controller?.resume(if (lookFirst) handBackNote(current.pauseReason, pausedMs) else null)
+        val event = AgentEvent.RunResumed(handBack = lookFirst, takeoverMs = takeoverMs)
+        activeSession?.broadcast(event)
+        state.value = state.value.applyEvent(event)
+        endTakeover()
+    }
+
+    /** 交回时给模型的那句话（定稿 27-5）。这一轮没在操作屏幕（没有光晕）时不提屏幕。 */
+    private fun handBackNote(reason: PauseReason?, pausedMs: Long): String {
+        val seconds = ((pausedMs + 500) / 1000).coerceAtLeast(1)
+        val screen = glowView != null && !glowRetired.value
+        return when {
+            reason?.byTouch == true ->
+                "用户刚才操作过手机约 $seconds 秒，屏幕可能变了：先看当前屏幕再决定下一步；用户改过的按用户的来，不要改回去。"
+            screen -> "任务暂停了约 $seconds 秒，期间用户可能操作过手机：先看当前屏幕再决定下一步；用户改过的按用户的来，不要改回去。"
+            else -> "任务暂停了约 $seconds 秒：按当前情况重新决定下一步。"
+        }
+    }
+
+    // ── 人接管（规范 8.1「人接管」，定稿 27）─────────────────────────────
+
+    /** 别处被按下（[io.github.fartown.movo.agent.overlay.HumanTouchWatcher]，主线程）。 */
+    private fun onOutsidePress(flags: Int, eventTime: Long) {
+        if (io.github.fartown.movo.agent.device.AgentTouchInjection.isAgentTouch(flags, eventTime)) return
+        // 没在停手、也不会停手（没有任务、在 Movo 里等）：每次按下都会来，不去查前台窗口。
+        val armed = takeoverArmed()
+        if (takeover.phase == TakeoverTracker.Phase.IDLE && !armed) return
+        val step = takeover.onHumanTouch(
+            now = android.os.SystemClock.uptimeMillis(),
+            armed = armed,
+            shadeOpen = AgentAccessibilityService.systemSurfaceOpen.value,
+            foregroundNow = foregroundSnapshot(),
+        ) ?: return
+        AndroidAgentLogger.info("Agent takeover: human press -> $step")
+        applyTakeoverStep(step)
+    }
+
+    /**
+     * 你碰屏幕会让 Movo 停手的时候：用户自己发起的这一轮正在别的 App 里操作（光晕亮着）、在跑；
+     * Movo 自己的界面不在前台、没在打字补充、没有卡等你作答、没锁屏。
+     */
+    private fun takeoverArmed(): Boolean {
+        val session = activeSession ?: return false
+        return !session.isTerminal && foregroundRunActive() && state.value.phase == AgentOverlayPhase.RUNNING &&
+            glowView != null && !glowRetired.value && !VoiceSurfaceTracker.appVisible && !pausedForTyping &&
+            InteractionCardCoordinator.pending.value == null && !isKeyguardLocked()
+    }
+
+    private fun foregroundSnapshot(): TakeoverTracker.Foreground? = runCatching {
+        AgentAccessibilityService.current()?.rootInActiveWindow?.let { root ->
+            TakeoverTracker.Foreground(root.packageName?.toString(), root.windowId)
+        }
+    }.getOrNull()
+
+    private fun applyTakeoverStep(step: TakeoverTracker.Step) {
+        when (step) {
+            is TakeoverTracker.Step.Stop -> {
+                mainHandler.removeCallbacksAndMessages(takeoverToken)
+                hintShownThisStop = false
+                requestPause(step.reason)
+                if (step.reason == PauseReason.TOUCH) {
+                    // 稍等一下再弹提示：是拉通知栏的话，球马上会藏起来，提示不闪一下。
+                    mainHandler.postDelayed({
+                        if (takeover.phase == TakeoverTracker.Phase.TOUCH) showOrbHint()
+                    }, takeoverToken, TakeoverTracker.HINT_DELAY_MS)
+                    mainHandler.postDelayed({
+                        takeover.onConfirmDue()?.let(::applyTakeoverStep)
+                    }, takeoverToken, TakeoverTracker.SHADE_WINDOW_MS)
+                }
+            }
+            is TakeoverTracker.Step.Reason -> {
+                activeSession?.takeIf { !it.isTerminal }?.let {
+                    io.github.fartown.movo.diagnostics.runlog.RunLog.pause(it.runId, step.reason.wireValue)
+                }
+                notePause(step.reason)
+                if (step.reason == PauseReason.TAKEOVER) showOrbHint()
+            }
+            TakeoverTracker.Step.Settle -> mainHandler.postDelayed({
+                takeover.onSettleDue(foregroundSnapshot())?.let(::applyTakeoverStep)
+            }, takeoverToken, TakeoverTracker.SETTLE_MS)
+            TakeoverTracker.Step.AutoResume -> requestResume(handBack = false)
+        }
+    }
+
+    /** 交回、结束、换成别的暂停：停手的状态、提示与常驻通知都复位。 */
+    private fun endTakeover() {
+        takeover.reset()
+        mainHandler.removeCallbacksAndMessages(takeoverToken)
+        hideOrbHint()
+        HumanTakeover.publish(state.value.pauseReason.takeIf { state.value.phase == AgentOverlayPhase.PAUSED })
+    }
+
+    /** 球旁「已停手，你来操作」（定稿 27-2）：展开卡开着、球藏着或在拖动时不弹；每次停手只弹一次，2 秒后缩回。 */
+    private fun showOrbHint() {
+        if (hintShownThisStop) return
+        val wm = windowManager ?: return
+        val orb = orbView ?: return
+        if (orb.visibility != View.VISIBLE || orb.alpha < 1f || orbDragging || !collapsed.value || overlaysHiddenBySystem) return
+        publishOrbRect()
+        val center = orbCenterOnScreen.value ?: return
+        hintShownThisStop = true
+        val width = dpToPx(ORB_HINT_WIDTH_DP)
+        val height = dpToPx(ORB_HINT_HEIGHT_DP)
+        val half = dpToPx(ORB_DISC_DP) / 2
+        val lp = (hintParams ?: WindowManager.LayoutParams(
+            width,
+            height,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.TOP or Gravity.START }).apply {
+            // 窗口靠球的那条边与球的外缘对齐，提示从球里长出来、朝屏幕中心那一侧。
+            x = if (orbOnEnd.value) (center.x + half - width).toInt() else (center.x - half).toInt()
+            y = (center.y - height / 2f).toInt()
+        }
+        val view = hintView
+        if (view == null) {
+            val created = createOverlayComposeView {
+                FlavorModule.runSurface.OrbHint(visible = hintVisible.value, anchorEnd = orbOnEnd.value)
+            }
+            if (runCatching { wm.addView(created, lp) }.isFailure) return
+            hintView = created
+        } else {
+            runCatching { wm.updateViewLayout(view, lp) }
+        }
+        hintParams = lp
+        hintVisible.value = true
+        mainHandler.postDelayed({ hideOrbHint() }, takeoverToken, TakeoverTracker.HINT_HOLD_MS)
+    }
+
+    /** 缩回球里，播完再撤窗口。 */
+    private fun hideOrbHint() {
+        val view = hintView ?: return
+        hintVisible.value = false
+        mainHandler.postDelayed({
+            if (hintView === view && !hintVisible.value) removeOrbHintWindow()
+        }, hintRemovalToken, ORB_HINT_EXIT_MS)
+    }
+
+    private fun removeOrbHintWindow() {
+        mainHandler.removeCallbacksAndMessages(hintRemovalToken)
+        hintView?.let { view -> runCatching { windowManager?.removeView(view) } }
+        hintView = null
+        hintParams = null
+        hintVisible.value = false
     }
 
     private fun requestSupplement(text: String) {
@@ -1462,6 +1656,9 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         windowManager = wm
         overlayOwner = owner
 
+        // 认别处按下的 1×1 浮窗要在悬浮球、展开卡之前加：按在它们上面时不会通知它（定稿 27）。
+        touchWatcher.detach()
+        touchWatcher.attach(owner, wm, overlayType())
         showGlow(wm)
 
         // ── 光球窗口：始终显示，右侧中下 ──────────────────────────────
@@ -1558,6 +1755,7 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         windowManager = null
         overlayOwner = null
         orbEntrance = false
+        removeOrbHintWindow()
         showOverlay()
         orbEntrance = true
         restoreOrbPosition = null
@@ -2148,6 +2346,7 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         applySystemSurfaceHiding(orbView, orbParams)
         applySystemSurfaceHiding(bubbleView, bubbleParams)
         applySystemSurfaceHiding(glowView, glowParams)
+        if (hide) removeOrbHintWindow()
     }
 
     /** 按 [overlaysHiddenBySystem] 藏起或还原一个浮窗；新加的窗口也调一次，拉下通知栏期间出现的窗口同样藏着。 */
@@ -2582,10 +2781,10 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         // 所以打开补充输入时先暂停（停在下一步之前），发送或取消后再继续。
         if (focusable && activeSession != null && state.value.phase == AgentOverlayPhase.RUNNING) {
             pausedForTyping = true
-            requestPause()
+            requestPause(PauseReason.TYPING)
         } else if (!focusable && pausedForTyping) {
             pausedForTyping = false
-            if (activeSession != null && state.value.phase == AgentOverlayPhase.PAUSED) requestResume()
+            if (activeSession != null && state.value.phase == AgentOverlayPhase.PAUSED) requestResume(handBack = false)
         }
         lp.flags = nextFlags
         runCatching { wm.updateViewLayout(bubble, lp) }.onFailure { throwable ->
@@ -3017,6 +3216,8 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
     }
 
     private fun removeAmbientWindows() {
+        touchWatcher.detach()
+        removeOrbHintWindow()
         orbDiscRect = null
         orbCenterOnScreen.value = null
         removeZoneView?.let { view -> runCatching { windowManager?.removeView(view) } }
@@ -3233,6 +3434,12 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         const val PANEL_SHADOW_DP = 12
         /** 展开卡先播完缩回球心（PANEL_MORPH_OUT_MS 250）再移除窗口；多留一帧余量。 */
         const val BUBBLE_EXIT_MS = io.github.fartown.movo.agent.overlay.PANEL_MORPH_OUT_MS + 20L
+
+        /** 球旁「已停手，你来操作」的窗口（定稿 27-2）：够放提示 + 离球 8 + 球 32，上下留阴影余量；窗口不接触摸。 */
+        const val ORB_HINT_WIDTH_DP = 260
+        const val ORB_HINT_HEIGHT_DP = 64
+        /** 提示缩回球里（`standardExit` 170ms）播完再撤窗口。 */
+        const val ORB_HINT_EXIT_MS = io.github.fartown.movo.ui.theme.MovoMotion.STANDARD_EXIT + 30L
 
         /** 任务在其他 App 里结束后，悬浮球保留 ✓ / ! 的时长。 */
         const val RESULT_ORB_HOLD_MS = 3_000L

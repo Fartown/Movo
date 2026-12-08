@@ -106,6 +106,9 @@ internal object AgentRuntimeWire {
      */
     const val MSG_INTERACTION_REPLY = 19
 
+    /** client -> service：暂停一个正在跑的 run（语音口令「暂停」，规范 8.5）。 */
+    const val MSG_PAUSE = 20
+
     private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val SERVICE_CLASS = "io.github.fartown.movo.agent.runtime.AgentRuntimeService"
 
@@ -814,9 +817,16 @@ internal object AgentRuntimeWire {
                 putBoolean("anchor", event.anchor)
             }
 
-            AgentEvent.RunPaused -> putString(KEY_TYPE, "run_paused")
+            is AgentEvent.RunPaused -> {
+                putString(KEY_TYPE, "run_paused")
+                putString("reason", event.reason.wireValue)
+            }
 
-            AgentEvent.RunResumed -> putString(KEY_TYPE, "run_resumed")
+            is AgentEvent.RunResumed -> {
+                putString(KEY_TYPE, "run_resumed")
+                putBoolean("hand_back", event.handBack)
+                event.takeoverMs?.let { putLong("takeover_ms", it) }
+            }
 
             is AgentEvent.ToolStarted -> {
                 putString(KEY_TYPE, "tool_started")
@@ -996,9 +1006,12 @@ internal object AgentRuntimeWire {
             anchor = bundle.getBoolean("anchor"),
         )
 
-        "run_paused" -> AgentEvent.RunPaused
+        "run_paused" -> AgentEvent.RunPaused(PauseReason.fromWireValue(bundle.getString("reason")))
 
-        "run_resumed" -> AgentEvent.RunResumed
+        "run_resumed" -> AgentEvent.RunResumed(
+            handBack = bundle.getBoolean("hand_back"),
+            takeoverMs = if (bundle.containsKey("takeover_ms")) bundle.getLong("takeover_ms") else null,
+        )
 
         "tool_started" -> AgentEvent.ToolStarted(
             round = bundle.getInt("round"),

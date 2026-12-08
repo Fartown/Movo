@@ -904,7 +904,7 @@ internal class RootShellDeviceController(
                 "INVALID_NODE_BOUNDS",
                 "滚动区域过小或不在屏幕内",
             )
-        val result = AgentTouchInjection.touchAt(gesture.start.x.toFloat(), gesture.start.y.toFloat()) {
+        val result = AgentTouchInjection.touchAt(gesture.start.x.toFloat(), gesture.start.y.toFloat(), root = true) {
             runSuText(
                 "input swipe ${gesture.start.x} ${gesture.start.y} " +
                     "${gesture.end.x} ${gesture.end.y} 300",
@@ -1051,9 +1051,9 @@ internal class RootShellDeviceController(
     private fun inputCommand(command: String, tool: String, touchAt: Pair<Int, Int>? = null): String {
         if (!rootAvailable()) return rootRequired()
         val result = if (touchAt == null) {
-            AgentTouchInjection.during { runSuText(command, timeoutSeconds = 8) }
+            AgentTouchInjection.during(AgentTouchInjection.Kind.ROOT) { runSuText(command, timeoutSeconds = 8) }
         } else {
-            AgentTouchInjection.touchAt(touchAt.first.toFloat(), touchAt.second.toFloat()) {
+            AgentTouchInjection.touchAt(touchAt.first.toFloat(), touchAt.second.toFloat(), root = true) {
                 runSuText(command, timeoutSeconds = 8)
             }
         }

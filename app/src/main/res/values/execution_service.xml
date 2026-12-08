@@ -8,4 +8,7 @@
     <string name="execution_label_chatgpt_login">Waiting for ChatGPT sign-in to finish</string>
     <string name="execution_label_background_command">Background command is running</string>
     <string name="execution_label_terminal">Terminal session is running</string>
+    <string name="execution_takeover_title">Stopped. Your turn.</string>
+    <string name="execution_takeover_text">Tap Continue on the floating ball to hand it back</string>
+    <string name="execution_takeover_shade_text">Picks up again if you\'re still on the same page after closing</string>
 </resources>

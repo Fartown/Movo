@@ -86,6 +86,7 @@ internal class AgentLoop(
 
         while (true) {
             runController.throwIfCancelled()
+            runController.beginDecision()?.let(::attachHandBackNote)
             if (purpose.allowsTools) appendPendingSteeringMessage()
 
             val roundTools = if (purpose.allowsTools) withFinishReply(toolsForRound?.invoke() ?: tools) else JSONArray()
@@ -333,6 +334,7 @@ internal class AgentLoop(
         modelToolCall: AgentModelClient.ToolCall,
     ): ToolOutcome {
         runController.throwIfCancelled()
+        runController.staleDecision()?.let { stale -> return voidedOutcome(round, modelToolCall, stale.note) }
         val toolCall = toolExecutor.normalize(toolCallValidator.normalize(modelToolCall))
         // 目录里没有、但工具本身存在（如任务中途关了开关）：说清是哪个开关或权限，而不是笼统的「未声明」。
         if (!toolCallValidator.declares(toolCall.name)) {
@@ -384,6 +386,44 @@ internal class AgentLoop(
         if (!args.has(FINISH_REPLY_ARG)) return call
         args.remove(FINISH_REPLY_ARG)
         return call.copy(argumentsJson = args.toString())
+    }
+
+    /**
+     * 交回后作废的调用（定稿 27-5）：暂停前决定的这一步不执行，界面上也不出现（没有发生的事不算一步）；
+     * 历史里照样要有结果（每个 tool_call 都要有），[note] 只在这一批第一条里说明为什么、接下来怎么做。
+     */
+    private fun voidedOutcome(
+        round: Int,
+        toolCall: AgentModelClient.ToolCall,
+        note: String?,
+    ): ToolOutcome {
+        io.github.fartown.movo.diagnostics.runlog.RunLogRecorder.toolVoided(round, toolCall)
+        val result = AgentModelClient.ToolResult(
+            content = JSONObject()
+                .put("ok", false)
+                .put("code", NOT_EXECUTED_AFTER_PAUSE)
+                .put("message", listOfNotNull(VOIDED_MESSAGE, note).joinToString(" "))
+                .toString(),
+        )
+        return ToolOutcome(toolCall, result)
+    }
+
+    /**
+     * 这一批工具都执行完了才交回：给模型的话附在最后一条工具结果上（它还没发给模型，不改模型看过的东西），
+     * 不另加一条用户消息——历史里的用户消息要和界面上的一一对应（编辑、重新生成按它定位）。
+     * 暂停前的截图已经过时，一起丢掉。最后一条不是工具结果（还没看过屏幕）时不用说。
+     */
+    private fun attachHandBackNote(note: String) {
+        discardPendingToolImageMessage()
+        val last = messages.optJSONObject(messages.length() - 1)?.takeIf { it.optString("role") == "tool" } ?: return
+        val content = last.optString("content")
+        val updated = runCatching { JSONObject(content).put("after_pause", note).toString() }
+            .getOrElse { "$content\n\n$note" }
+        last.put("content", updated)
+        io.github.fartown.movo.diagnostics.runlog.RunLogRecorder.handBackNote(last.optString("tool_call_id"), note)
+        // 同一个对象也在 transcript 里：长度没变，强制再发一次，落盘的是真正发给模型的内容。
+        publishedTranscriptSize = -1
+        publishTranscript()
     }
 
     private fun rejectedToolOutcome(
@@ -535,6 +575,8 @@ internal class AgentLoop(
         const val FINISH_REPLY_ARG = "reply"
         const val FINISH_REPLY_DESCRIPTION =
             "这一步做完整个任务就结束时填：成功后直接对用户说的一句话（如「已打开哔哩哔哩」），不会再有下一轮。之后还要继续操作就不填。"
+        const val NOT_EXECUTED_AFTER_PAUSE = "NOT_EXECUTED_AFTER_PAUSE"
+        const val VOIDED_MESSAGE = "没有执行：这一步是任务暂停前决定的，交回后已作废。"
     }
 }
 

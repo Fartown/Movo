@@ -459,7 +459,9 @@ internal fun ChatMessageItem(
             onSelectCandidate = { onSelectReplyCandidate(message.id, it) },
             modifier = modifier,
         )
-        is SystemNoticeMessageUi -> if (message.code == SystemNoticeCode.ContextCompaction) {
+        is SystemNoticeMessageUi -> if (message.code == SystemNoticeCode.Takeover) {
+            TakeoverStep(message = message, modifier = modifier)
+        } else if (message.code == SystemNoticeCode.ContextCompaction) {
             ContextCompactionMarker(message = message, modifier = modifier)
         } else if (message.code == SystemNoticeCode.ModelRetry) {
             ModelRetryNotice(message = message, active = noticeActive, modifier = modifier)
@@ -488,6 +490,7 @@ internal fun ChatMessageItem(
                                     SystemNoticeCode.ModelRetry -> R.string.system_notice_model_retry
                                     SystemNoticeCode.RuntimeFailed -> R.string.system_notice_runtime_failed
                                     SystemNoticeCode.Interrupted -> R.string.system_notice_interrupted
+                                    SystemNoticeCode.Takeover -> R.string.movo_takeover_done
                                 },
                             ),
                         )

@@ -663,8 +663,17 @@ class AgentRuntimeWireTest {
 
     @Test
     fun pauseStateAndToolTimesSurviveTheWire() {
-        assertEquals(AgentEvent.RunPaused, AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(AgentEvent.RunPaused)))
-        assertEquals(AgentEvent.RunResumed, AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(AgentEvent.RunResumed)))
+        PauseReason.entries.forEach { reason ->
+            val paused = AgentEvent.RunPaused(reason)
+            assertEquals(paused, AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(paused)))
+        }
+        listOf(
+            AgentEvent.RunResumed(),
+            AgentEvent.RunResumed(handBack = true),
+            AgentEvent.RunResumed(handBack = true, takeoverMs = 8_000L),
+        ).forEach { resumed ->
+            assertEquals(resumed, AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(resumed)))
+        }
         val started = AgentEvent.ToolStarted(1, "call", "tap", "点击").apply { atMillis = 1_700_000_000_000L }
         val decoded = AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(started)) as AgentEvent.ToolStarted
         assertEquals(started, decoded)
